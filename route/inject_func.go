@@ -128,7 +128,7 @@ func InjectFunc(ctx *socreq.GinContext, handlerFunc *model.HandlerFuncInOut) ([]
 			//fmt.Println(inputValues[0].Kind().String())
 			//fmt.Println(inputValues[0].String())
 			if inParam.AssignType == model.UnAssign {
-				continue
+				return nil, errors.NewAppError(boot_error_consts.ControllerMethodError, "unsupported unassigned param: "+inParam.Name)
 			}
 
 			if inParam.AssignType == model.BodyAssign {
@@ -137,18 +137,39 @@ func InjectFunc(ctx *socreq.GinContext, handlerFunc *model.HandlerFuncInOut) ([]
 					logger.Logger().Error(err)
 					return nil, err
 				}
-				msg := validate.ValidateObject(val)
-				if msg != "" {
-					return nil, errors.NewAppError(errors.ParamError, msg)
+				if val.IsValid() && (val.Kind() == reflect.Struct || (val.Kind() == reflect.Ptr && !val.IsNil() && val.Elem().Kind() == reflect.Struct)) {
+					msg := validate.ValidateObject(val.Interface())
+					if msg != "" {
+						return nil, errors.NewAppError(errors.ParamError, msg)
+					}
 				}
 				//fmt.Println(json.ToJson(val))
 				inputValues[i] = *val
 				continue
 			}
 
+			converter, isBase := ParamConverter[inParam.Kind]
+			isTime := inParam.Type != nil && (inParam.Type.String() == "time.Time" || inParam.Type.String() == "types.Time")
+			if !isBase && !isTime {
+				return nil, errors.NewAppError(boot_error_consts.ControllerMethodError, "unsupported param type: "+inParam.Name)
+			}
+
 			val := getParamString(ctx.Ctx, &inParam)
-			if v, ok := ParamConverter[inParam.Kind]; ok {
-				value, err := parseBaseType(val, v, &inParam)
+			if val == "" {
+				if inParam.IsNeed {
+					return nil, errors.NewAppError(errors.ParamError, inParam.Name)
+				}
+				if inParam.Type != nil {
+					if inParam.IsPointer {
+						inputValues[i] = reflect.Zero(reflect.PtrTo(inParam.Type))
+					} else {
+						inputValues[i] = reflect.Zero(inParam.Type)
+					}
+					continue
+				}
+			}
+			if isBase {
+				value, err := parseBaseType(val, converter, &inParam)
 				if err != nil {
 					logger.Logger().Error(err)
 					return nil, err
@@ -157,33 +178,35 @@ func InjectFunc(ctx *socreq.GinContext, handlerFunc *model.HandlerFuncInOut) ([]
 				continue
 			}
 
-			if inParam.Type.String() == "time.Time" || inParam.Type.String() == "types.Time" {
-				value, err := parseTimeType(val, &inParam)
-				if err != nil {
-					logger.Logger().Error(err)
-					return nil, err
-				}
-				inputValues[i] = *value
-				continue
+			value, err := parseTimeType(val, &inParam)
+			if err != nil {
+				logger.Logger().Error(err)
+				return nil, err
 			}
+			inputValues[i] = *value
 		}
 	}
 
 	return reflect.ValueOf(handlerFunc.Func).Call(inputValues), nil
 }
 
-// parseBaseType 转换基本类型
+// parseBaseType 转换基本类型（支持自定义命名底层类型如 type Status int）
 func parseBaseType(val string, funcc func(v string) (interface{}, error), inParam *model.InParamsType) (*reflect.Value, errors.AppError) {
 	value, err := funcc(val)
 	if err != nil {
 		logger.Logger().Error(err)
 		return nil, errors.NewAppErrorByExistError(boot_error_consts.ParseParamError, err, inParam.Name)
 	}
-	va := reflect.ValueOf(value)
-	if !inParam.IsPointer {
-		va = va.Elem()
+	elem := reflect.ValueOf(value).Elem()
+	if inParam.Type != nil && elem.Type() != inParam.Type && elem.Type().ConvertibleTo(inParam.Type) {
+		elem = elem.Convert(inParam.Type)
 	}
-	return &va, nil
+	if inParam.IsPointer {
+		ptr := reflect.New(elem.Type())
+		ptr.Elem().Set(elem)
+		return &ptr, nil
+	}
+	return &elem, nil
 }
 
 // parseTimeType 转换时间类型
@@ -197,12 +220,17 @@ func parseTimeType(val string, inParam *model.InParamsType) (*reflect.Value, err
 	var va reflect.Value
 	if inParam.Type.String() == "types.Time" {
 		tt := types.Time(t)
-		va = reflect.ValueOf(tt)
+		if inParam.IsPointer {
+			va = reflect.ValueOf(&tt)
+		} else {
+			va = reflect.ValueOf(tt)
+		}
 	} else {
-		va = reflect.ValueOf(t)
-	}
-	if inParam.IsPointer {
-		va = va.Addr()
+		if inParam.IsPointer {
+			va = reflect.ValueOf(&t)
+		} else {
+			va = reflect.ValueOf(t)
+		}
 	}
 	return &va, nil
 }
@@ -216,7 +244,10 @@ func getParamString(ctx *gin.Context, inParam *model.InParamsType) string {
 	case model.QueryAssign:
 		return ctx.DefaultQuery(inParam.Name, inParam.DefaultVal)
 	case model.HeaderAssign:
-		return ctx.GetHeader(inParam.Name)
+		if v := ctx.GetHeader(inParam.Name); v != "" {
+			return v
+		}
+		return inParam.DefaultVal
 	case model.PostFormAssign:
 		return ctx.DefaultPostForm(inParam.Name, inParam.DefaultVal)
 	}
@@ -227,7 +258,7 @@ func getParamString(ctx *gin.Context, inParam *model.InParamsType) string {
 func parseBody(ctx *gin.Context, inParam *model.InParamsType, reqContentType model.RouteReqContentType) (*reflect.Value, errors.AppError) {
 	newStrut := reflect.New(inParam.Type)
 	targetInterface := newStrut.Interface()
-	err := ctx.ShouldBindBodyWith(&targetInterface, parseBodyContentType(reqContentType))
+	err := ctx.ShouldBindBodyWith(targetInterface, parseBodyContentType(reqContentType))
 	if err != nil {
 		logger.Logger().Error(err)
 		return nil, errors.NewAppErrorByExistError(boot_error_consts.ParseParamError, err, inParam.Name)

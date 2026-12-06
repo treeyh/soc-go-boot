@@ -20,10 +20,6 @@ const (
 	HeaderAssign
 )
 
-var (
-	httpContent HttpContext
-)
-
 type HttpParamsAssignType int
 type RouteReqContentType string
 type RouteRespContentType string
@@ -136,10 +132,13 @@ func GetNewContext() context.Context {
 	return ctx
 }
 
+// GetHttpContext 从上下文获取 HttpContext；若 ctx 为空或未注入则返回新的零值实例，避免共享全局变量竞态
 func GetHttpContext(ctx context.Context) *HttpContext {
-	val := ctx.Value(boot_consts.ContextHttpContextKey)
-	if val == nil {
-		return &httpContent
+	if ctx == nil {
+		return &HttpContext{}
 	}
-	return val.(*HttpContext)
+	if val, ok := ctx.Value(boot_consts.ContextHttpContextKey).(*HttpContext); ok && val != nil {
+		return val
+	}
+	return &HttpContext{}
 }

@@ -2,10 +2,10 @@ SocBoot:
   DataSource:
     Master:
       Type: mysql
-      DBUrl: root:2Dv_v2VXnZ8PgG26f@(101.133.223.80:33309)/soc_memory_local?charset=utf8mb4&parseTime=True&loc=Asia%2FShanghai
+      DBUrl: root:YOUR_DB_PASSWORD@(127.0.0.1:3306)/soc_memory_local?charset=utf8mb4&parseTime=True&loc=Asia%2FShanghai
   Redis:
     master:
-      Host: 192.168.1.101
+      Host: 127.0.0.1
       Port: 6379
       User: ""
       Password: ""
@@ -21,20 +21,17 @@ SocBoot:
       Level: info
       IsSyncConsoleOut: true
       FileSize: 1024
-      MaxBackups: 20
-      Tag: log
+      FileNum: 20
     rr:
       LogPath: ""
       Level: info
       IsSyncConsoleOut: true
       FileSize: 1024
-      MaxBackups: 20
-      Tag: rr
+      FileNum: 20
     job:
       LogPath: ""
       Level: info
       IsSyncConsoleOut: true
       FileSize: 1024
-      MaxBackups: 20
-      Tag: job
+      FileNum: 20
 

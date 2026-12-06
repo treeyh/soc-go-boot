@@ -25,6 +25,9 @@ var (
 func init() {
 
 	checkOutParamMsgMap[model.RespContentTypeFile] = "resp.HttpFileRespResult"
+	checkOutParamMsgMap[model.RespContentTypeImage] = "resp.HttpFileRespResult"
+	checkOutParamMsgMap[model.RespContentTypeVideo] = "resp.HttpFileRespResult"
+	checkOutParamMsgMap[model.RespContentTypeAudio] = "resp.HttpFileRespResult"
 	checkOutParamMsgMap[model.RespContentTypeHtml] = "resp.HttpHtmlRespResult"
 	checkOutParamMsgMap[model.RespContentTypeRedirect] = "resp.HttpRedirectRespResult"
 	checkOutParamMsgMap[model.RespContentTypeXml] = "resp.HttpXmlRespResult"
@@ -33,6 +36,9 @@ func init() {
 	checkOutParamMsgMap[model.RespContentTypeText] = "resp.HttpTextRespResult"
 
 	responseFuncMap[model.RespContentTypeFile] = responseFile
+	responseFuncMap[model.RespContentTypeImage] = responseFile
+	responseFuncMap[model.RespContentTypeVideo] = responseFile
+	responseFuncMap[model.RespContentTypeAudio] = responseFile
 	responseFuncMap[model.RespContentTypeHtml] = responseHtml
 	responseFuncMap[model.RespContentTypeRedirect] = responseRedirect
 	responseFuncMap[model.RespContentTypeXml] = responseXml
@@ -45,8 +51,12 @@ func RegisterRoute(engine *gin.Engine, controllerStatusPath, controllerPath, goM
 	routeUrlMethodMap map[string]map[string]map[string][]string, handlerFuncMap map[string]model.HandlerFuncInOut,
 	contrs ...controller.IController) {
 
-	// 构造controllermap
-	if consts.GetCurrentEnv() == consts.EnvLocal {
+	// 构造controllermap（优先采用 boot_config.GetEnv，避免 -env=prod 与 SOC_RUN_ENV 分裂导致生产误触发代码生成）
+	curEnv := boot_config.GetEnv()
+	if curEnv == "" {
+		curEnv = consts.GetCurrentEnv()
+	}
+	if curEnv == consts.EnvLocal {
 		BuildRouteMap(controllerStatusPath, controllerPath, goModFilePath, genPath, contrs...)
 	}
 
@@ -68,7 +78,11 @@ func RegisterRoute(engine *gin.Engine, controllerStatusPath, controllerPath, goM
 func getHandlerFuncInOutsByKey(keys []string, handlerFuncMap map[string]model.HandlerFuncInOut) []model.HandlerFuncInOut {
 	funcs := make([]model.HandlerFuncInOut, 0, len(keys))
 	for _, v := range keys {
-		funcs = append(funcs, handlerFuncMap[v])
+		hf, ok := handlerFuncMap[v]
+		if !ok || hf.Func == nil {
+			panic("route handler not found in handlerFuncMap: " + v)
+		}
+		funcs = append(funcs, hf)
 	}
 	return funcs
 }
@@ -92,7 +106,9 @@ func buildHandler(method, preUrl, suffixUrl string, handlerFuncs []model.Handler
 		}
 
 		// 构建输出参数
-		checkAndBuildOutParam(targetType, &handlerFunc)
+		if err := checkAndBuildOutParam(targetType, &handlerFunc); err != nil {
+			panic(methodName + " " + err.Message())
+		}
 		handlerFunc.OutCount = len(handlerFunc.Outs)
 
 		urlPaths := strings.Split(suffixUrl, "/")
@@ -153,7 +169,7 @@ func checkAndBuildOutParam(targetType reflect.Type, handlerFunc *model.HandlerFu
 			handlerFunc.Outs[i].Type = elem.Elem()
 		} else {
 			handlerFunc.Outs[i].Kind = elem.Kind()
-			handlerFunc.Outs[i].Type = elem.Elem()
+			handlerFunc.Outs[i].Type = elem
 		}
 	}
 
@@ -209,8 +225,10 @@ func responseJson(ctx *socreq.GinContext, results []reflect.Value, err errors.Ap
 		return
 	}
 
-	if len(results) > 0 {
-		respObj = (results)[0].Interface().(*resp.HttpJsonRespResult)
+	if len(results) > 0 && results[0].IsValid() {
+		respObj, _ = results[0].Interface().(*resp.HttpJsonRespResult)
+	}
+	if respObj != nil {
 		controller.Json(ctx.Ctx, respObj.HttpStatus, respObj.Resp.Code, respObj.Resp.Message, respObj.Resp.Data)
 	} else {
 		controller.OkJson(ctx.Ctx, nil)
@@ -229,8 +247,8 @@ func responseHtml(ctx *socreq.GinContext, results []reflect.Value, err errors.Ap
 		controller.HtmlHttpRespResult(ctx.Ctx, respObj)
 		return
 	}
-	if len(results) > 0 {
-		respObj = (results)[0].Interface().(*resp.HttpHtmlRespResult)
+	if len(results) > 0 && results[0].IsValid() {
+		respObj, _ = results[0].Interface().(*resp.HttpHtmlRespResult)
 	}
 
 	controller.HtmlHttpRespResult(ctx.Ctx, respObj)
@@ -248,8 +266,8 @@ func responseText(ctx *socreq.GinContext, results []reflect.Value, err errors.Ap
 		controller.TextHttpRespResult(ctx.Ctx, respObj)
 		return
 	}
-	if len(results) > 0 {
-		respObj = (results)[0].Interface().(*resp.HttpTextRespResult)
+	if len(results) > 0 && results[0].IsValid() {
+		respObj, _ = results[0].Interface().(*resp.HttpTextRespResult)
 	}
 
 	controller.TextHttpRespResult(ctx.Ctx, respObj)
@@ -267,8 +285,8 @@ func responseXml(ctx *socreq.GinContext, results []reflect.Value, err errors.App
 		controller.XmlHttpRespResult(ctx.Ctx, respObj)
 		return
 	}
-	if len(results) > 0 {
-		respObj = (results)[0].Interface().(*resp.HttpXmlRespResult)
+	if len(results) > 0 && results[0].IsValid() {
+		respObj, _ = results[0].Interface().(*resp.HttpXmlRespResult)
 	}
 
 	controller.XmlHttpRespResult(ctx.Ctx, respObj)
@@ -286,8 +304,8 @@ func responseProtoBuf(ctx *socreq.GinContext, results []reflect.Value, err error
 		controller.ProtoBufHttpRespResult(ctx.Ctx, respObj)
 		return
 	}
-	if len(results) > 0 {
-		respObj = (results)[0].Interface().(*resp.HttpProtoBufRespResult)
+	if len(results) > 0 && results[0].IsValid() {
+		respObj, _ = results[0].Interface().(*resp.HttpProtoBufRespResult)
 	}
 
 	controller.ProtoBufHttpRespResult(ctx.Ctx, respObj)
@@ -305,8 +323,8 @@ func responseRedirect(ctx *socreq.GinContext, results []reflect.Value, err error
 		controller.RedirectHttpRespResult(ctx.Ctx, respObj)
 		return
 	}
-	if len(results) > 0 {
-		respObj = (results)[0].Interface().(*resp.HttpRedirectRespResult)
+	if len(results) > 0 && results[0].IsValid() {
+		respObj, _ = results[0].Interface().(*resp.HttpRedirectRespResult)
 	}
 
 	controller.RedirectHttpRespResult(ctx.Ctx, respObj)
@@ -324,8 +342,8 @@ func responseFile(ctx *socreq.GinContext, results []reflect.Value, err errors.Ap
 		controller.FileHttpRespResult(ctx.Ctx, respObj)
 		return
 	}
-	if len(results) > 0 {
-		respObj = (results)[0].Interface().(*resp.HttpFileRespResult)
+	if len(results) > 0 && results[0].IsValid() {
+		respObj, _ = results[0].Interface().(*resp.HttpFileRespResult)
 	}
 
 	controller.FileHttpRespResult(ctx.Ctx, respObj)

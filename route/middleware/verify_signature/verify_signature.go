@@ -1,6 +1,9 @@
 package verify_signature
 
 import (
+	"bytes"
+	"crypto/subtle"
+	"io"
 	"sort"
 	"strconv"
 	"strings"
@@ -16,34 +19,52 @@ import (
 	"github.com/treeyh/soc-go-common/core/errors"
 	"github.com/treeyh/soc-go-common/core/logger"
 	"github.com/treeyh/soc-go-common/core/utils/encrypt"
-	"github.com/treeyh/soc-go-common/core/utils/slice"
 	"github.com/treeyh/soc-go-common/core/utils/times"
 )
+
+const maxSignBodyBytes = 1 << 20 // 1MB
 
 var (
 	log = logger.Logger()
 
 	encryptMap = map[string]func(string) string{
 		boot_consts.SignPolicySha256: encrypt.SHA256String,
-		boot_consts.SignPolicyMd5:    encrypt.Md5V,
 	}
 )
 
-// StartVerifySignature 签名校验中间件，该中间件需要在logger中间件后初始化，匹配 logger.isNeedBody的body才会支持签名
+func isIgnoreURL(path string, ignoreUrls []string) bool {
+	for _, u := range ignoreUrls {
+		if u != "" && path == u {
+			return true
+		}
+	}
+	return false
+}
+
+func isSignedHeader(lowerKey string, configured []string) bool {
+	for _, h := range configured {
+		if h != "" && strings.EqualFold(lowerKey, h) {
+			return true
+		}
+	}
+	return false
+}
+
+// StartVerifySignature 签名校验中间件
 func StartVerifySignature(getVerifyConfig func(*gin.Context) *boot_config.VerifyConfig) gin.HandlerFunc {
 	return func(c *gin.Context) {
-
-		if !boot_config.GetSocConfig().Signature.Enable ||
-			slice.ContainString(c.Request.URL.Path, boot_config.GetSocConfig().Signature.IgnoreUrls) {
+		cfg := boot_config.GetSocConfig()
+		if cfg == nil || cfg.Signature == nil || !cfg.Signature.Enable ||
+			isIgnoreURL(c.Request.URL.Path, cfg.Signature.IgnoreUrls) {
 			c.Next()
 			return
 		}
 
 		querys := c.Request.URL.Query()
 		env := boot_config.GetEnv()
-		if boot_config.GetSocConfig().Signature.IgnoreQuery != consts.EmptyStr && env != consts.EnvProd && env != consts.EnvStag {
+		if cfg.Signature.IgnoreQuery != consts.EmptyStr && env != consts.EmptyStr && env != consts.EnvProd && env != consts.EnvStag {
 			// 判断忽略参数是否存在
-			if _, ok := querys[boot_config.GetSocConfig().Signature.IgnoreQuery]; ok {
+			if _, ok := querys[cfg.Signature.IgnoreQuery]; ok {
 				c.Next()
 				return
 			}
@@ -53,6 +74,11 @@ func StartVerifySignature(getVerifyConfig func(*gin.Context) *boot_config.Verify
 			return
 		}
 
+		if getVerifyConfig == nil {
+			controller.FailJson(c, errors.NewAppError(boot_error_consts.SignKeyNotExist))
+			c.Abort()
+			return
+		}
 		verifyConfig := getVerifyConfig(c)
 		if verifyConfig == nil {
 			controller.FailJson(c, errors.NewAppError(boot_error_consts.SignKeyNotExist))
@@ -60,10 +86,8 @@ func StartVerifySignature(getVerifyConfig func(*gin.Context) *boot_config.Verify
 			return
 		}
 
-		// 签名源字符串 格式为：{timestampStr}&{排序后的keys对(除了时间戳和签名kv) key1=value1&key2=value2&key3=value3}[&{body}]&{签名key}
-		sourceStr := ""
-
-		sourceStr = buildSignSourceStr(c)
+		// 签名源字符串格式：{timestampStr}&{METHOD}&{PATH}[&{排序后的query kv}][&{排序后的header kv}][&{body}]&{签名key}
+		sourceStr := buildSignSourceStr(c)
 
 		reqSignStr := c.Request.Header.Get(boot_consts.HeaderSignKey)
 		signPolicy := c.Request.Header.Get(boot_consts.HeaderSignPolicyKey)
@@ -77,14 +101,14 @@ func StartVerifySignature(getVerifyConfig func(*gin.Context) *boot_config.Verify
 			} else {
 				sign = encryptMap[boot_consts.SignPolicySha256](sourceStrTemp)
 			}
-			if sign == reqSignStr {
+			if subtle.ConstantTimeCompare([]byte(sign), []byte(reqSignStr)) == 1 {
 				checkFlag = true
 				break
 			}
-			log.InfoCtx(c.Request.Context(), "sign policy: "+signPolicy+"; sign:"+sign+"; reqSign:"+reqSignStr+"; source:"+sourceStrTemp)
 		}
 
 		if !checkFlag {
+			log.WarnCtx(c.Request.Context(), "sign verify failed; policy:"+signPolicy+"; reqSignLen:"+strconv.Itoa(len(reqSignStr)))
 			controller.FailJson(c, errors.NewAppError(boot_error_consts.SignAuthFail))
 			c.Abort()
 			return
@@ -112,7 +136,7 @@ func checkTimestampOverLimit(c *gin.Context) bool {
 		err = errors.NewAppError(boot_error_consts.RequestTimestampOverLimit)
 
 		log.ErrorCtx2(c.Request.Context(), err, "now.Unix():"+strconv.FormatInt(now.Unix(), 10)+";now:"+now.String()+
-			";now.Unix():"+strconv.FormatInt(timestamp.UTC().Unix(), 10)+";now:"+timestamp.UTC().String())
+			";timestamp.Unix():"+strconv.FormatInt(timestamp.UTC().Unix(), 10)+";timestamp:"+timestamp.UTC().String())
 
 		controller.FailJson(c, err)
 		c.Abort()
@@ -121,40 +145,90 @@ func checkTimestampOverLimit(c *gin.Context) bool {
 	return true
 }
 
+func readBodyForSign(c *gin.Context) string {
+	if body := model.GetHttpContext(c.Request.Context()).Body; body != "" {
+		return body
+	}
+	if c.Request.Body == nil {
+		return ""
+	}
+	origBody := c.Request.Body
+	raw, err := io.ReadAll(io.LimitReader(origBody, maxSignBodyBytes))
+	if err != nil {
+		c.Request.Body = io.NopCloser(io.MultiReader(bytes.NewReader(raw), origBody))
+		return ""
+	}
+	if len(raw) < maxSignBodyBytes {
+		_ = origBody.Close()
+		c.Request.Body = io.NopCloser(bytes.NewReader(raw))
+	} else {
+		c.Request.Body = io.NopCloser(io.MultiReader(bytes.NewReader(raw), origBody))
+	}
+	return string(raw)
+}
+
 // buildSignSourceStr 构造签名源字符串
 func buildSignSourceStr(c *gin.Context) string {
-	// 收集 query和header参数
-	params := make(map[string]string)
-	keys := make([]string, 0)
+	var sb strings.Builder
+	sb.WriteString(c.Request.Header.Get(boot_consts.HeaderTimestampKey))
+	sb.WriteByte('&')
+	sb.WriteString(c.Request.Method)
+	sb.WriteByte('&')
+	sb.WriteString(c.Request.URL.Path)
+
+	// 1. 全量 Query 参数按 key 及同 key 多值排序拼接，防止多值参数篡改
 	querys := c.Request.URL.Query()
-	for k, _ := range querys {
-		params[k] = querys[k][0]
-		keys = append(keys, k)
+	queryKeys := make([]string, 0, len(querys))
+	for k := range querys {
+		queryKeys = append(queryKeys, k)
 	}
-	for k, _ := range c.Request.Header {
+	sort.Strings(queryKeys)
+	for _, k := range queryKeys {
+		if strings.EqualFold(k, boot_consts.HeaderSignKey) || strings.EqualFold(k, boot_consts.HeaderTimestampKey) {
+			continue
+		}
+		vals := append([]string(nil), querys[k]...)
+		sort.Strings(vals)
+		for _, val := range vals {
+			sb.WriteByte('&')
+			sb.WriteString(k)
+			sb.WriteByte('=')
+			sb.WriteString(val)
+		}
+	}
+
+	// 2. 配置的签名 Header 独立命名空间排序拼接，避免与 Query 同名冲突或重复
+	var configuredHeaders []string
+	if cfg := boot_config.GetSocConfig(); cfg != nil && cfg.Signature != nil {
+		configuredHeaders = cfg.Signature.Headers
+	}
+	headerMap := make(map[string]string)
+	headerKeys := make([]string, 0)
+	for k := range c.Request.Header {
 		lowerKey := strings.ToLower(k)
-		if !slice.ContainString(lowerKey, boot_config.GetSocConfig().Signature.Headers) {
+		if strings.EqualFold(lowerKey, boot_consts.HeaderSignKey) || strings.EqualFold(lowerKey, boot_consts.HeaderTimestampKey) {
 			continue
 		}
-		params[lowerKey] = c.Request.Header.Get(k)
-		keys = append(keys, lowerKey)
-	}
-	// 排序
-	sort.Strings(keys)
-
-	// 签名源字符串 格式为：{timestampStr}&{排序后的keys对(除了时间戳和签名kv) key1=value1&key2=value2&key3=value3}[&{body}]&{签名key}
-	sourceStr := c.Request.Header.Get(boot_consts.HeaderTimestampKey)
-
-	for _, v := range keys {
-		if v == boot_consts.HeaderSignKey || v == boot_consts.HeaderTimestampKey {
+		if !isSignedHeader(lowerKey, configuredHeaders) {
 			continue
 		}
-		sourceStr += "&" + v + "=" + params[v]
+		if _, exists := headerMap[lowerKey]; !exists {
+			headerKeys = append(headerKeys, lowerKey)
+		}
+		headerMap[lowerKey] = c.Request.Header.Get(k)
 	}
-	body := model.GetHttpContext(c.Request.Context()).Body
-	if body != "" {
-		sourceStr += "&" + body
+	sort.Strings(headerKeys)
+	for _, k := range headerKeys {
+		sb.WriteByte('&')
+		sb.WriteString(k)
+		sb.WriteByte('=')
+		sb.WriteString(headerMap[k])
 	}
-	return sourceStr
 
+	// 3. 请求体（支持 JSON/XML/Form 等任意类型，独立读取并恢复 Body）
+	if body := readBodyForSign(c); body != "" {
+		sb.WriteByte('&')
+		sb.WriteString(body)
+	}
+	return sb.String()
 }

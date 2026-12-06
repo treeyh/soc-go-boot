@@ -6,12 +6,13 @@ import (
 	"github.com/treeyh/soc-go-common/core/errors"
 	"github.com/treeyh/soc-go-common/core/logger"
 	"golang.org/x/time/rate"
-	"time"
 )
 
 func SetUp(maxBurstSize int) gin.HandlerFunc {
-
-	limiter := rate.NewLimiter(rate.Every(time.Second*1), maxBurstSize)
+	if maxBurstSize <= 0 {
+		maxBurstSize = 1
+	}
+	limiter := rate.NewLimiter(rate.Limit(maxBurstSize), maxBurstSize)
 	return func(c *gin.Context) {
 		if limiter.Allow() {
 			c.Next()

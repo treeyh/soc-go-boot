@@ -47,11 +47,12 @@ func SortLangInfo(langs []langInfo, by SortBy) { // SortPerson 方法
 
 // formatRequestLang 格式化请求头语言  zh-CN,zh;q=0.9,en;q=0.8,en-GB;q=0.7,en-US;q=0.6
 func formatRequestLang(ctx context.Context, acceptLang string) string {
-	if !boot_config.GetSocConfig().I18n.Enable {
+	cfg := boot_config.GetSocConfig()
+	if cfg == nil || cfg.I18n == nil || !cfg.I18n.Enable {
 		return ""
 	}
 	if acceptLang == "" {
-		return boot_config.GetSocConfig().I18n.DefaultLang
+		return cfg.I18n.DefaultLang
 	}
 
 	als := strings.Split(acceptLang, ",")
@@ -59,12 +60,13 @@ func formatRequestLang(ctx context.Context, acceptLang string) string {
 	langs := make([]langInfo, 0, len(als))
 	for _, v := range als {
 		ss := strings.Split(v, ";")
-		if ss[0] == "" || strings.Contains(ss[0], "=") {
+		code := strings.TrimSpace(ss[0])
+		if code == "" || strings.Contains(code, "=") {
 			continue
 		}
 		if len(ss) <= 1 {
 			langs = append(langs, langInfo{
-				LangCode: ss[0],
+				LangCode: code,
 				Weight:   1,
 			})
 			continue
@@ -72,86 +74,108 @@ func formatRequestLang(ctx context.Context, acceptLang string) string {
 		ss2 := strings.Split(ss[1], "=")
 		if len(ss2) <= 1 {
 			langs = append(langs, langInfo{
-				LangCode: ss[0],
+				LangCode: code,
 				Weight:   0.9,
 			})
 			continue
 		}
-		q, err := strconv.ParseFloat(ss2[1], 10)
+		q, err := strconv.ParseFloat(strings.TrimSpace(ss2[1]), 64)
 		if err != nil {
 			langs = append(langs, langInfo{
-				LangCode: ss[0],
+				LangCode: code,
 				Weight:   0.9,
 			})
 			continue
 		}
 		langs = append(langs, langInfo{
-			LangCode: ss[0],
+			LangCode: code,
 			Weight:   q,
 		})
 	}
 	if len(langs) <= 0 {
-		return boot_config.GetSocConfig().I18n.DefaultLang
+		return cfg.I18n.DefaultLang
 	}
 
 	sort.Sort(langInfoWrapper{langs, func(p, q *langInfo) bool {
 		return q.Weight < p.Weight // Weight 递减排序
 	}})
 
-	langCode := langs[0].LangCode
-	if strings.Contains(langCode, boot_consts.LangZhCn) || strings.Contains(langCode, boot_consts.LangZhChs) {
+	langCode := strings.ToLower(langs[0].LangCode)
+	if strings.Contains(langCode, strings.ToLower(boot_consts.LangZhCn)) || strings.Contains(langCode, strings.ToLower(boot_consts.LangZhChs)) {
 		return boot_consts.LangZhCn
-	} else if strings.Contains(langCode, boot_consts.LangZhTw) || strings.Contains(langCode, boot_consts.LangZhHk) || strings.Contains(langCode, boot_consts.LangZhMo) || strings.Contains(langCode, boot_consts.LangZhCht) {
+	} else if strings.Contains(langCode, strings.ToLower(boot_consts.LangZhTw)) || strings.Contains(langCode, strings.ToLower(boot_consts.LangZhHk)) || strings.Contains(langCode, strings.ToLower(boot_consts.LangZhMo)) || strings.Contains(langCode, strings.ToLower(boot_consts.LangZhCht)) {
 		return boot_consts.LangZhTw
-		// } else if strings.Contains(langCode, boot_consts.LangEnUs) {
-		// 	return boot_consts.LangEnUs
-		// } else if strings.Contains(langCode, boot_consts.LangEnGb) {
-		// 	return boot_consts.LangEnGb
-	} else if strings.Contains(langCode, boot_consts.LangEn) {
+	} else if strings.Contains(langCode, strings.ToLower(boot_consts.LangEn)) {
 		return boot_consts.LangEn
 	}
-	return boot_config.GetSocConfig().I18n.DefaultLang
+	return cfg.I18n.DefaultLang
 }
 
 type bodyLogWriter struct {
 	gin.ResponseWriter
-	body *bytes.Buffer
+	body      *bytes.Buffer
+	maxBytes  int
+	truncated bool
 }
 
-func (w bodyLogWriter) Write(b []byte) (int, error) {
+func (w *bodyLogWriter) shouldBuffer() bool {
+	if w.maxBytes <= 0 || w.truncated {
+		return false
+	}
+	if isBinaryContent(w.Header().Get("Content-Type")) {
+		return false
+	}
+	if strings.Contains(strings.ToLower(w.Header().Get("Content-Disposition")), "attachment") {
+		return false
+	}
+	return true
+}
+
+func (w *bodyLogWriter) appendLogBytes(b []byte) {
+	if !w.shouldBuffer() || len(b) == 0 {
+		return
+	}
+	remain := w.maxBytes - w.body.Len()
+	if remain <= 0 {
+		w.truncated = true
+		return
+	}
+	if len(b) > remain {
+		w.body.Write(b[:remain])
+		w.truncated = true
+		return
+	}
 	w.body.Write(b)
+}
+
+func (w *bodyLogWriter) Write(b []byte) (int, error) {
+	w.appendLogBytes(b)
 	return w.ResponseWriter.Write(b)
 }
 
-// getClientIp 获取请求ip
+func (w *bodyLogWriter) WriteString(s string) (int, error) {
+	if w.shouldBuffer() && len(s) > 0 {
+		remain := w.maxBytes - w.body.Len()
+		if remain <= 0 {
+			w.truncated = true
+		} else if len(s) > remain {
+			w.body.WriteString(s[:remain])
+			w.truncated = true
+		} else {
+			w.body.WriteString(s)
+		}
+	}
+	return w.ResponseWriter.WriteString(s)
+}
+
+func (w *bodyLogWriter) loggedBody() string {
+	if w.truncated {
+		return w.body.String() + "...(truncated)"
+	}
+	return w.body.String()
+}
+
+// getClientIp 获取请求ip，遵循 Gin TrustedProxies 配置防止伪造代理头
 func getClientIp(c *gin.Context) string {
-	ips := c.Request.Header.Get("X-Forwarded-For")
-	ipss := strings.Split(ips, ",")
-	if len(ipss) > 0 {
-		ip := strings.TrimSpace(ipss[0])
-		if ip != "" {
-			return ip
-		}
-	}
-	ips = c.Request.Header.Get("HTTP_CLIENT_IP")
-	ipss = strings.Split(ips, ",")
-	if len(ipss) > 0 {
-		ip := strings.TrimSpace(ipss[0])
-		if ip != "" {
-			return ip
-		}
-	}
-	ips = c.Request.Header.Get("HTTP_X_FORWARDED_FOR")
-	ipss = strings.Split(ips, ",")
-	if len(ipss) > 0 {
-		ip := strings.TrimSpace(ipss[0])
-		if ip != "" {
-			return ip
-		}
-	}
-	ip := strings.TrimSpace(c.Request.Header.Get("X-Real-IP"))
-	if ip != "" {
-		return ip
-	}
 	return c.ClientIP()
 }

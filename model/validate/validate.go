@@ -1,6 +1,7 @@
 package validate
 
 import (
+	stderrors "errors"
 	"strings"
 
 	"github.com/go-playground/locales/zh"
@@ -50,24 +51,24 @@ func init() {
 
 func checkEmailHost(fl validator.FieldLevel) bool {
 	email := fl.Field().String()
-	if strings.Contains(email, "@email.com") {
-		return true
-	}
-	return false
+	return strings.HasSuffix(email, "@email.com")
 }
 
 // ValidateObject 校验对象参数
 func ValidateObject(obj interface{}) string {
-
 	errs := make([]string, 0)
 	err := vali.Struct(obj)
 	if err != nil {
-		for _, err := range err.(validator.ValidationErrors) {
+		var validationErrs validator.ValidationErrors
+		if !stderrors.As(err, &validationErrs) {
+			return err.Error()
+		}
+		for _, fieldErr := range validationErrs {
 			// 翻译错误信息
-			if v, ok := customValidateMap[err.Tag()]; ok {
+			if v, ok := customValidateMap[fieldErr.Tag()]; ok {
 				errs = append(errs, v.message)
 			} else {
-				errs = append(errs, err.Translate(trans))
+				errs = append(errs, fieldErr.Translate(trans))
 			}
 		}
 		msg := strings.Join(errs, ",")

@@ -3,6 +3,10 @@ package controller
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"path/filepath"
+	"time"
+
 	"github.com/gin-gonic/gin"
 	"github.com/treeyh/soc-go-boot/boot_config"
 	"github.com/treeyh/soc-go-boot/model"
@@ -10,8 +14,6 @@ import (
 	"github.com/treeyh/soc-go-common/core/errors"
 	"github.com/treeyh/soc-go-common/core/logger"
 	"github.com/treeyh/soc-go-common/library/i18n"
-	"path/filepath"
-	"time"
 )
 
 var (
@@ -25,12 +27,20 @@ type IController interface {
 }
 
 func getCodeLangMessage(ctx context.Context, err errors.AppError) string {
-	if boot_config.GetSocConfig().I18n.Enable {
-		args := err.Args()
-		if len(args) > 0 {
-			return i18n.GetByDefault(model.GetHttpContext(ctx).Lang, fmt.Sprintf(fmt.Sprintf("ErrorMsg.%d", err.Code()), args), err.Message())
+	if err == nil {
+		return ""
+	}
+	cfg := boot_config.GetSocConfig()
+	if cfg != nil && cfg.I18n != nil && cfg.I18n.Enable {
+		key := fmt.Sprintf("ErrorMsg.%d", err.Code())
+		tpl := i18n.Get(model.GetHttpContext(ctx).Lang, key)
+		if tpl == "" {
+			return err.Message()
 		}
-		return i18n.GetByDefault(model.GetHttpContext(ctx).Lang, fmt.Sprintf("ErrorMsg.%d", err.Code()), err.Message())
+		if args := err.Args(); len(args) > 0 {
+			return fmt.Sprintf(tpl, args...)
+		}
+		return tpl
 	}
 	return err.Message()
 }
@@ -104,6 +114,9 @@ func OkHttpRespResult(data ...interface{}) *resp.HttpJsonRespResult {
 }
 
 func HttpRespResult(respResult *resp.RespResult) *resp.HttpJsonRespResult {
+	if respResult == nil {
+		return &resp.HttpJsonRespResult{HttpStatus: 200}
+	}
 	return &resp.HttpJsonRespResult{
 		Resp:       *respResult,
 		HttpStatus: 200,
@@ -150,6 +163,10 @@ func json(c *gin.Context, httpStatus int, code int, msg string, data ...interfac
 }
 
 func TextHttpRespResult(c *gin.Context, resp *resp.HttpTextRespResult) {
+	if resp == nil {
+		c.Status(http.StatusOK)
+		return
+	}
 	if resp.HttpStatus == 0 {
 		resp.HttpStatus = 200
 	}
@@ -157,6 +174,10 @@ func TextHttpRespResult(c *gin.Context, resp *resp.HttpTextRespResult) {
 }
 
 func HtmlHttpRespResult(c *gin.Context, resp *resp.HttpHtmlRespResult) {
+	if resp == nil {
+		c.Status(http.StatusOK)
+		return
+	}
 	if resp.HttpStatus == 0 {
 		resp.HttpStatus = 200
 	}
@@ -164,6 +185,10 @@ func HtmlHttpRespResult(c *gin.Context, resp *resp.HttpHtmlRespResult) {
 }
 
 func XmlHttpRespResult(c *gin.Context, resp *resp.HttpXmlRespResult) {
+	if resp == nil {
+		c.Status(http.StatusOK)
+		return
+	}
 	if resp.HttpStatus == 0 {
 		resp.HttpStatus = 200
 	}
@@ -171,6 +196,10 @@ func XmlHttpRespResult(c *gin.Context, resp *resp.HttpXmlRespResult) {
 }
 
 func ProtoBufHttpRespResult(c *gin.Context, resp *resp.HttpProtoBufRespResult) {
+	if resp == nil {
+		c.Status(http.StatusOK)
+		return
+	}
 	if resp.HttpStatus == 0 {
 		resp.HttpStatus = 200
 	}
@@ -178,6 +207,10 @@ func ProtoBufHttpRespResult(c *gin.Context, resp *resp.HttpProtoBufRespResult) {
 }
 
 func RedirectHttpRespResult(c *gin.Context, resp *resp.HttpRedirectRespResult) {
+	if resp == nil {
+		c.Status(http.StatusOK)
+		return
+	}
 	if resp.HttpStatus == 0 {
 		resp.HttpStatus = 302
 	}
@@ -185,8 +218,9 @@ func RedirectHttpRespResult(c *gin.Context, resp *resp.HttpRedirectRespResult) {
 }
 
 func FileHttpRespResult(c *gin.Context, resp *resp.HttpFileRespResult) {
-	if resp.HttpStatus == 0 {
-		resp.HttpStatus = 200
+	if resp == nil {
+		c.Status(http.StatusOK)
+		return
 	}
 	if resp.FileName == "" {
 		resp.FileName = filepath.Base(resp.FilePath)

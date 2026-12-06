@@ -1,14 +1,19 @@
 package boot_config
 
 import (
+	"sync"
+
 	"github.com/spf13/viper"
 	"github.com/treeyh/soc-go-common/core/config"
 )
 
-var conf = SocBootConfig{
-	Viper:   viper.New(),
-	SocBoot: nil,
-}
+var (
+	confMu sync.RWMutex
+	conf   = SocBootConfig{
+		Viper:   viper.New(),
+		SocBoot: nil,
+	}
+)
 
 type SocBootConfig struct {
 	Viper   *viper.Viper
@@ -74,34 +79,41 @@ type VerifyConfig struct {
 }
 
 func GetSocConfig() *SocConfig {
+	confMu.RLock()
+	defer confMu.RUnlock()
 	return conf.SocBoot
 }
 
 func LoadEnvConfig(dir string, config string, env string) {
-	loadConfig(dir, config, "")
+	newConf := SocBootConfig{
+		Viper:   viper.New(),
+		SocBoot: nil,
+	}
+	loadConfigInto(&newConf, dir, config, "")
 
 	if env != "" {
-		loadConfig(dir, config, env)
+		loadConfigInto(&newConf, dir, config, env)
 	}
+
+	confMu.Lock()
+	conf = newConf
+	confMu.Unlock()
 }
 
-// loadConfig 加载配置
-func loadConfig(dir string, config string, env string) {
+// loadConfigInto 加载配置到独立的 SocBootConfig 实例，避免多次/跨环境加载产生配置残留与竞态
+func loadConfigInto(target *SocBootConfig, dir string, config string, env string) {
 	configName := config
 	if env != "" {
 		configName += "." + env
 	}
-	if conf.Viper == nil {
-		conf.Viper = viper.New()
-	}
 
-	conf.Viper.SetConfigName(configName)
-	conf.Viper.AddConfigPath(dir)
-	conf.Viper.SetConfigType("yml")
-	if err := conf.Viper.MergeInConfig(); err != nil {
+	target.Viper.SetConfigName(configName)
+	target.Viper.AddConfigPath(dir)
+	target.Viper.SetConfigType("yml")
+	if err := target.Viper.MergeInConfig(); err != nil {
 		panic("Load config file fail. " + err.Error())
 	}
-	if err := conf.Viper.Unmarshal(&conf); err != nil {
+	if err := target.Viper.Unmarshal(target); err != nil {
 		panic("Load config file fail. " + err.Error())
 	}
 }

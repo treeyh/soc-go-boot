@@ -1,15 +1,16 @@
 package route
 
 import (
-	"github.com/treeyh/soc-go-boot/model"
-	"github.com/treeyh/soc-go-common/core/consts"
-	"github.com/treeyh/soc-go-common/core/utils/file"
-	"github.com/treeyh/soc-go-common/core/utils/strs"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/treeyh/soc-go-boot/model"
+	"github.com/treeyh/soc-go-common/core/consts"
+	"github.com/treeyh/soc-go-common/core/utils/strs"
 )
 
 const (
@@ -59,7 +60,7 @@ func init() {
 				AssignType: {{.assignType}},
 				ParamsType: model.ParamsType{
 					IsPointer:  {{.isPointer}},
-					DefaultVal: "{{.defaultVal}}",
+					DefaultVal: {{.defaultVal}},
 					IsNeed:     {{.isNeed}},
 					Type:       nil,
 					Kind:       0,
@@ -85,24 +86,49 @@ func init() {
 	genFileName = "comment_route_gen.go"
 )
 
-// genRouterCode 构建路由初始化代码
-func genRouterCode(genPath, moduleName string, buildRouteMethodMap map[string]model.HandlerFuncInOut, buildRoutePathMap map[string]map[string]map[string][]string) {
-
+// writeRouterCodeFile 原子生成路由代码文件，写失败时保留既有文件并返回 error
+func writeRouterCodeFile(genPath, moduleName string, buildRouteMethodMap map[string]model.HandlerFuncInOut, buildRoutePathMap map[string]map[string]map[string][]string) error {
 	filePath := filepath.Join(genPath, genFileName)
-
-	if file.ExistFile(filePath) {
-		os.Remove(filePath)
-	}
 
 	pathMapCode := genPathMapCode(buildRoutePathMap)
 	funcListCode := genHandlerFuncMapCode(buildRouteMethodMap)
 
 	content := strings.ReplaceAll(globalRouterTemplate, "{{.routersDir}}", "route")
 	content = strings.ReplaceAll(content, "{{.appModuleName}}", moduleName)
-
 	content = strings.ReplaceAll(content, "{{.routeCodeInfo}}", blankStr+""+consts.LineSep+pathMapCode+consts.LineSep+consts.LineSep+funcListCode)
 
-	file.WriteFile(filePath, content)
+	tmpFile, err := os.CreateTemp(genPath, ".comment_route_gen_*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmpFile.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if _, err = tmpFile.WriteString(content); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err = tmpFile.Close(); err != nil {
+		return err
+	}
+	if err = os.Rename(tmpPath, filePath); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+// genRouterCode 构建路由初始化代码
+func genRouterCode(genPath, moduleName string, buildRouteMethodMap map[string]model.HandlerFuncInOut, buildRoutePathMap map[string]map[string]map[string][]string) {
+	if err := writeRouterCodeFile(genPath, moduleName, buildRouteMethodMap, buildRoutePathMap); err != nil {
+		log.Error("Regenerate routing code failed: " + err.Error())
+		panic("regenerate routing code failed: " + err.Error())
+	}
 
 	time.Sleep(3 * time.Second)
 
@@ -117,12 +143,30 @@ func genPathMapCode(buildRoutePathMap map[string]map[string]map[string][]string)
 	routeUrlMethodMapLines := make([]string, 0)
 
 	routeUrlMethodMapLines = append(routeUrlMethodMapLines, blankStr+"routeUrlMethodMapTmp := make(map[string]map[string]map[string][]string)", consts.EmptyStr)
-	for preUrl, preRouteMap := range buildRoutePathMap {
+	preUrls := make([]string, 0, len(buildRoutePathMap))
+	for preUrl := range buildRoutePathMap {
+		preUrls = append(preUrls, preUrl)
+	}
+	sort.Strings(preUrls)
+	for _, preUrl := range preUrls {
+		preRouteMap := buildRoutePathMap[preUrl]
 		routeUrlMethodMapLines = append(routeUrlMethodMapLines, blankStr+"routeUrlMethodMapTmp[\""+preUrl+"\"] = make(map[string]map[string][]string)")
 
-		for route, methodMap := range preRouteMap {
+		routes := make([]string, 0, len(preRouteMap))
+		for route := range preRouteMap {
+			routes = append(routes, route)
+		}
+		sort.Strings(routes)
+		for _, route := range routes {
+			methodMap := preRouteMap[route]
 			routeUrlMethodMapLines = append(routeUrlMethodMapLines, blankStr+"routeUrlMethodMapTmp[\""+preUrl+"\"][\""+route+"\"] = make(map[string][]string)")
-			for method, handlerNames := range methodMap {
+			methods := make([]string, 0, len(methodMap))
+			for method := range methodMap {
+				methods = append(methods, method)
+			}
+			sort.Strings(methods)
+			for _, method := range methods {
+				handlerNames := methodMap[method]
 				routeUrlMethodMapLines = append(routeUrlMethodMapLines, blankStr+"routeUrlMethodMapTmp[\""+preUrl+"\"][\""+route+"\"][\""+method+"\"] = make([]string, "+strconv.Itoa(len(handlerNames))+")")
 				for i, handlerName := range handlerNames {
 					routeUrlMethodMapLines = append(routeUrlMethodMapLines, blankStr+"routeUrlMethodMapTmp[\""+preUrl+"\"][\""+route+"\"][\""+method+"\"]["+strconv.Itoa(i)+"] = \""+handlerName+"\"")
@@ -143,7 +187,13 @@ func genHandlerFuncMapCode(buildRouteMethodMap map[string]model.HandlerFuncInOut
 
 	controllerNameMap := make(map[string]string)
 
-	for k, handlerFunc := range buildRouteMethodMap {
+	methodKeys := make([]string, 0, len(buildRouteMethodMap))
+	for k := range buildRouteMethodMap {
+		methodKeys = append(methodKeys, k)
+	}
+	sort.Strings(methodKeys)
+	for _, k := range methodKeys {
+		handlerFunc := buildRouteMethodMap[k]
 
 		controllerInstanceName := strs.LcFirst(handlerFunc.ControllerName)
 		controllerNameMap[controllerInstanceName] = handlerFunc.ControllerName
@@ -164,7 +214,7 @@ func genHandlerFuncMapCode(buildRouteMethodMap map[string]model.HandlerFuncInOut
 			code := strings.ReplaceAll(handlerFuncInParamTemplate, "{{.inParamName}}", inParam.Name)
 			code = strings.ReplaceAll(code, "{{.assignType}}", strconv.Itoa(int(inParam.AssignType)))
 			code = strings.ReplaceAll(code, "{{.isPointer}}", strconv.FormatBool(inParam.IsPointer))
-			code = strings.ReplaceAll(code, "{{.defaultVal}}", strings.ReplaceAll(inParam.DefaultVal, "\"", "\\\""))
+			code = strings.ReplaceAll(code, "{{.defaultVal}}", strconv.Quote(inParam.DefaultVal))
 			code = strings.ReplaceAll(code, "{{.isNeed}}", strconv.FormatBool(inParam.IsNeed))
 			inParamsCode = append(inParamsCode, code)
 		}
@@ -188,9 +238,14 @@ func genHandlerFuncMapCode(buildRouteMethodMap map[string]model.HandlerFuncInOut
 		handlerFuncsCode = append(handlerFuncsCode, blankStr+"handlerFuncMapTmp[\""+k+"\"] = "+code)
 	}
 
-	controllerInstanceCode := make([]string, 0)
-	for k, v := range controllerNameMap {
-		controllerInstanceCode = append(controllerInstanceCode, blankStr+k+" := &controller."+v+"{}")
+	controllerInstanceKeys := make([]string, 0, len(controllerNameMap))
+	for k := range controllerNameMap {
+		controllerInstanceKeys = append(controllerInstanceKeys, k)
+	}
+	sort.Strings(controllerInstanceKeys)
+	controllerInstanceCode := make([]string, 0, len(controllerInstanceKeys))
+	for _, k := range controllerInstanceKeys {
+		controllerInstanceCode = append(controllerInstanceCode, blankStr+k+" := &controller."+controllerNameMap[k]+"{}")
 	}
 
 	genCode := strings.Join(controllerInstanceCode, consts.LineSep) + consts.LineSep + strings.Join(handlerFuncsCode, consts.LineSep) + consts.LineSep + blankStr + "handlerFuncMap = handlerFuncMapTmp" //" + suffix + "
@@ -203,12 +258,14 @@ func getRouteReqContentTypeString(contentType model.RouteReqContentType) string 
 	switch contentType {
 	case model.ReqContentTypeJson:
 		return "model.ReqContentTypeJson"
+	case model.ReqContentTypeXml:
+		return "model.ReqContentTypeXml"
 	case model.ReqContentTypeProtoBuf:
 		return "model.ReqContentTypeProtoBuf"
 	case model.ReqContentTypeFile:
 		return "model.ReqContentTypeFile"
 	default:
-		return "model.ReqContentTypeXml"
+		return "model.ReqContentTypeJson"
 	}
 }
 
@@ -219,6 +276,8 @@ func getRouteRespContentTypeString(contentType model.RouteRespContentType) strin
 		return "model.RespContentTypeJson"
 	case model.RespContentTypeText:
 		return "model.RespContentTypeText"
+	case model.RespContentTypeXml:
+		return "model.RespContentTypeXml"
 	case model.RespContentTypeProtoBuf:
 		return "model.RespContentTypeProtoBuf"
 	case model.RespContentTypeFile:
@@ -234,7 +293,7 @@ func getRouteRespContentTypeString(contentType model.RouteRespContentType) strin
 	case model.RespContentTypeAudio:
 		return "model.RespContentTypeAudio"
 	default:
-		return "model.RespContentTypeXml"
+		return "model.RespContentTypeJson"
 	}
 }
 

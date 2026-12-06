@@ -7,9 +7,7 @@ SocBoot:
   DataSource:
     master:
       Type: mysql
-#      DBUrl: root:mysqldev@127.0.0.1:3306/dbname?charset=utf8mb4&parseTime=True&loc=Local
-#      DBUrl: root:mysqldev@(192.168.1.101:3306)/soc_memory_local?charset=utf8mb4&parseTime=True&loc=Asia%2FShanghai
-      DBUrl: root:Mysql123@(127.0.0.1:3306)/soc_memory_local?charset=utf8mb4&parseTime=True&loc=Asia%2FShanghai
+      DBUrl: root:YOUR_DB_PASSWORD@(127.0.0.1:3306)/soc_memory_local?charset=utf8mb4&parseTime=True&loc=Asia%2FShanghai
       MaxIdleConns: 10
       MaxOpenConns: 100
       ConnMaxLifetime: 7200
@@ -23,7 +21,7 @@ SocBoot:
     Server: "127.0.0.1:6831"
   Redis:
     master:
-      Host: 192.168.1.101
+      Host: 127.0.0.1
       Port: 6379
       User: ""
       Password: ""
@@ -39,52 +37,49 @@ SocBoot:
       Level: info
       IsSyncConsoleOut: true
       FileSize: 1024
-      MaxBackups: 20
-      Tag: log
+      FileNum: 20
     rr:
       LogPath: ./logs/rr.log
       Level: info
       IsSyncConsoleOut: true
       FileSize: 1024
-      MaxBackups: 20
-      Tag: rr
+      FileNum: 20
     job:
       LogPath: ./logs/job.log
       Level: info
       IsSyncConsoleOut: true
       FileSize: 1024
-      MaxBackups: 20
-      Tag: job
+      FileNum: 20
   Kafka:
-    NameServers: 192.168.1.181:9092
+    NameServers: 127.0.0.1:9092
     ReconsumeTimes: 3
   ElasticSearch:
-    ServerUrls: ["http://192.168.2.179:9200"]
+    ServerUrls: ["http://127.0.0.1:9200"]
     Auth:
       UserName: ""
       Password: ""
   WeChat:
     default:
       Type: weapp
-      AppId: wx419a2e54798f89b9
-      AppSecret: 14b55a789ff553681d88d22f80101095
+      AppId: YOUR_WECHAT_APP_ID
+      AppSecret: YOUR_WECHAT_APP_SECRET
       Host: https://api.weixin.qq.com
   ALiYun:
     default:
-      AccessKey: 123
-      AccessKeySecret: 345
-      RegionId: 567
+      AccessKey: YOUR_ALIYUN_ACCESS_KEY
+      AccessKeySecret: YOUR_ALIYUN_ACCESS_KEY_SECRET
+      RegionId: cn-hangzhou
   Params:
     # id盐
-    IdSalt: jss#Es84
+    IdSalt: YOUR_ID_SALT
 
 AppParams:
   Test: test
-  Email: email@mail.com
+  Email: user@example.com
   WeChat:
     Type: weapp
-    AppId: wx419a2e54798f89b9
-    AppSecret: 14b55a789ff553681d88d22f80101095
+    AppId: YOUR_WECHAT_APP_ID
+    AppSecret: YOUR_WECHAT_APP_SECRET
     Host: https://api.weixin.qq.com
 
 

@@ -6,13 +6,13 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
-	"io"
 	"os"
 	"path/filepath"
 	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/treeyh/soc-go-boot/controller"
@@ -37,8 +37,8 @@ var (
 
 // BuildRouteMap 本地环境根据Controller注释构建RouteMap
 func BuildRouteMap(controllerStatusPath, controllerPath, goModFilePath, genPath string, contrs ...controller.IController) {
-
-	if !checkControllerStatus(controllerStatusPath, controllerPath) {
+	changed, newStatus := checkControllerStatus(controllerStatusPath, controllerPath)
+	if !changed {
 		return
 	}
 
@@ -48,7 +48,17 @@ func BuildRouteMap(controllerStatusPath, controllerPath, goModFilePath, genPath 
 	log.Info("buildRouteMap2:" + json.ToJsonIgnoreError(buildRouteMap2))
 
 	moduleName := readGoModModule(goModFilePath)
-	genRouterCode(genPath, moduleName, buildRouteMap, buildRouteMap2)
+	if err := writeRouterCodeFile(genPath, moduleName, buildRouteMap, buildRouteMap2); err != nil {
+		log.Error("Regenerate routing code failed: " + err.Error())
+		panic("regenerate routing code failed: " + err.Error())
+	}
+	if err := saveControllerStatus(controllerStatusPath, newStatus); err != nil {
+		log.Error("Save controller status failed: " + err.Error())
+	}
+
+	time.Sleep(3 * time.Second)
+	log.Info("Routing code regenerated, please restart ......")
+	os.Exit(0)
 }
 
 // buildHandlerFuncMap 解析controller 构建 HandlerFucMap, 返回两个对象，一个key是controllerName.methodName,value是controller.method，第二个对象key是PreUrl, 子key是RouteUrl, 再子key是httpMethod, value 是 controllerName.methodName 列表
@@ -177,21 +187,16 @@ func parseHandlerFunc(controllerName, preUrl string, specDecl *ast.FuncDecl) *mo
 			routeMethods = append(routeMethods, routeMethod)
 		}
 		if strings.HasPrefix(t, "@Param") {
-			pv := getParams(strings.TrimSpace(strings.TrimLeft(t, "@Param")))
+			pv := getParams(strings.TrimSpace(strings.TrimPrefix(t, "@Param")))
 			if len(pv) < 4 {
-				log.Error("Invalid @Param format. Needs at least 4 parameters")
+				log.Error("Invalid @Param format. Needs at least 4 parameters: " + t)
+				continue
 			}
 			param := model.InParamsType{}
 			param.Name = pv[0]
 			param.AssignType = getParamAssignType(pv[1])
-			param.DefaultVal = pv[2]
-
-			switch len(pv) {
-			case 4:
-				param.IsNeed, _ = strconv.ParseBool(pv[2])
-				param.DefaultVal = ""
-			case 5:
-				param.IsNeed, _ = strconv.ParseBool(pv[2])
+			param.IsNeed, _ = strconv.ParseBool(pv[2])
+			if len(pv) >= 5 {
 				param.DefaultVal = pv[3]
 			}
 			paramMaps[param.Name] = param
@@ -225,16 +230,13 @@ func parseHandlerFunc(controllerName, preUrl string, specDecl *ast.FuncDecl) *mo
 	if specDecl.Type.Results != nil && specDecl.Type.Results.List != nil {
 		for _, param := range specDecl.Type.Results.List {
 			if len(param.Names) > 0 {
-				for _, pn := range param.Names {
-					fmt.Sprint("return:" + pn.Name)
+				for range param.Names {
 					outs = append(outs, model.ParamsType{})
 				}
 			} else {
 				outs = append(outs, model.ParamsType{})
 			}
 		}
-	} else {
-		outs = append(outs, model.ParamsType{})
 	}
 	handlerFunc.Outs = outs
 	return &handlerFunc
@@ -360,71 +362,65 @@ func readGoModModule(goModPath string) string {
 		}
 	}()
 
-	buf := bufio.NewReader(file)
-	for {
-		line, err := buf.ReadString('\n')
-		if err != nil {
-			if err == io.EOF {
-				break
-			} else {
-				panic("read go mod file fail! " + err.Error())
-			}
-		}
-
-		line = strings.TrimSpace(line)
+	scanner := bufio.NewScanner(file)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
 		if !strings.HasPrefix(line, "module ") {
 			continue
 		}
-		line = strings.Replace(line, "module ", "", 1)
+		line = strings.TrimPrefix(line, "module ")
 		return strings.TrimSpace(line)
+	}
+	if err := scanner.Err(); err != nil {
+		panic("read go mod file fail! " + err.Error())
 	}
 	return ""
 }
 
-// checkControllerStatus 获取controller文件状态
-func checkControllerStatus(controllerStatusPath, controllerPath string) bool {
-	t := false
-
+// checkControllerStatus 检查 controller 文件增删改状态（不提前落盘，避免代码生成失败后误跳过）
+func checkControllerStatus(controllerStatusPath, controllerPath string) (bool, map[string]int64) {
+	changed := false
 	controllerStatusFilePath := filepath.Join(controllerStatusPath, controllerStatusTmpFileName)
+	oldMap := make(map[string]int64)
 	if !file.ExistFile(controllerStatusFilePath) {
-		t = true
+		changed = true
+	} else {
+		tmpContent, err := os.ReadFile(controllerStatusFilePath)
+		if err != nil {
+			changed = true
+		} else if err := json.FromJson(string(tmpContent), &oldMap); err != nil {
+			changed = true
+		}
 	}
-
-	tmpContent, err := os.ReadFile(controllerStatusFilePath)
-	if err != nil {
-		t = true
-	}
-	tmpJson := string(tmpContent)
-	tmpMap := make(map[string]int64)
-	json.FromJson(tmpJson, &tmpMap)
 
 	files, err := file.GetDirSon(controllerPath)
 	if err != nil {
-		return true
+		return true, oldMap
 	}
+	newMap := make(map[string]int64)
 	for _, v := range files {
-		if v.IsDir() {
+		if v.IsDir() || !strings.HasSuffix(strings.ToLower(v.Name()), "controller.go") {
 			continue
 		}
+		newMap[v.Name()] = v.ModTime().Unix()
+	}
 
-		if fi, ok := tmpMap[v.Name()]; ok {
-			if fi != v.ModTime().Unix() {
-				if strings.HasSuffix(v.Name(), "_controller.go") {
-					t = true
-					tmpMap[v.Name()] = v.ModTime().Unix()
+	if !changed {
+		if len(newMap) != len(oldMap) {
+			changed = true
+		} else {
+			for name, modTime := range newMap {
+				if oldTime, ok := oldMap[name]; !ok || oldTime != modTime {
+					changed = true
+					break
 				}
 			}
-			continue
-		}
-
-		if strings.HasSuffix(v.Name(), "controller.go") {
-			t = true
-			tmpMap[v.Name()] = v.ModTime().Unix()
 		}
 	}
+	return changed, newMap
+}
 
-	if t {
-		file.WriteFile(controllerStatusFilePath, json.ToJsonIgnoreError(tmpMap))
-	}
-	return t
+func saveControllerStatus(controllerStatusPath string, statusMap map[string]int64) error {
+	controllerStatusFilePath := filepath.Join(controllerStatusPath, controllerStatusTmpFileName)
+	return file.WriteFile(controllerStatusFilePath, json.ToJsonIgnoreError(statusMap))
 }

@@ -15,7 +15,6 @@ import (
 	"github.com/treeyh/soc-go-common/core/logger"
 	"github.com/treeyh/soc-go-common/core/utils/network"
 	"github.com/treeyh/soc-go-common/core/utils/slice"
-	"github.com/treeyh/soc-go-common/core/utils/strs"
 	"github.com/treeyh/soc-go-common/core/utils/times"
 	"github.com/treeyh/soc-go-common/core/utils/uuid"
 	"go.uber.org/zap"
@@ -23,15 +22,23 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-var _ignoreLogUrls = make([]string, 0)
+const maxLogBodyBytes = 64 << 10 // 64KB
+
+func maskAuthToken(token string) string {
+	if token == "" {
+		return ""
+	}
+	return "***"
+}
 
 func newTraceId() string {
 	return fmt.Sprintf("%s_%s", network.GetIntranetIp(), uuid.NewUuid())
 }
 
 func isBinaryContent(contentType string) bool {
-	return strings.Contains(contentType, "image") || strings.Contains(contentType, "video") ||
-		strings.Contains(contentType, "audio")
+	lower := strings.ToLower(contentType)
+	return strings.Contains(lower, "image/") || strings.Contains(lower, "video/") ||
+		strings.Contains(lower, "audio/") || strings.Contains(lower, "application/octet-stream")
 }
 
 func isMultipart(contentType string) bool {
@@ -64,8 +71,12 @@ func getTraceIdSpanId(c *gin.Context) (string, string) {
 }
 
 func StartTrace(ignoreLogUrls ...string) gin.HandlerFunc {
-
-	_ignoreLogUrls = append(_ignoreLogUrls, ignoreLogUrls...)
+	localIgnoreUrls := make([]string, 0, len(ignoreLogUrls))
+	for _, u := range ignoreLogUrls {
+		if u != "" {
+			localIgnoreUrls = append(localIgnoreUrls, u)
+		}
+	}
 
 	return func(c *gin.Context) {
 
@@ -105,18 +116,20 @@ func StartTrace(ignoreLogUrls ...string) gin.HandlerFunc {
 			DeviceId:      deviceId,
 		}
 
-		if isNeedBody(contentType) {
-			// 判断不是上传文件等大消息体，记录消息体日志
-			// c.Request.ParseForm()
-			// postForm = c.Request.PostForm.Encode()
-			data, err := c.GetRawData()
+		if isNeedBody(contentType) && c.Request.Body != nil {
+			origBody := c.Request.Body
+			data, err := io.ReadAll(io.LimitReader(origBody, maxLogBodyBytes+1))
 			if err != nil {
 				logger.Logger().Info(err.Error())
 			}
-			if data != nil {
+			if len(data) > maxLogBodyBytes {
+				// 恢复完整请求体供下游读取，日志仅记录截断前缀防止 OOM
+				c.Request.Body = io.NopCloser(io.MultiReader(bytes.NewReader(data), origBody))
+				body = string(data[:maxLogBodyBytes]) + "...(truncated)"
+			} else {
+				_ = origBody.Close()
+				c.Request.Body = io.NopCloser(bytes.NewReader(data))
 				body = string(data)
-				// 重新写入body
-				c.Request.Body = io.NopCloser(bytes.NewBuffer(data))
 				httpContext.Body = body
 			}
 		}
@@ -126,35 +139,34 @@ func StartTrace(ignoreLogUrls ...string) gin.HandlerFunc {
 		c.Request = c.Request.WithContext(ctx)
 
 		c.Header(boot_consts.HeaderTraceIdKey, traceId)
-		blw := &bodyLogWriter{body: bytes.NewBufferString(""), ResponseWriter: c.Writer}
+		blw := &bodyLogWriter{
+			body:           bytes.NewBuffer(nil),
+			maxBytes:       maxLogBodyBytes,
+			ResponseWriter: c.Writer,
+		}
 		c.Writer = blw
 
 		c.Next()
 
-		urlCount := strs.LengthUnicode(httpContext.Url)
-		if urlCount <= 6 || httpContext.Url[urlCount-6:] != "health" {
+		if !strings.HasSuffix(c.Request.URL.Path, "health") {
 			// 仅记录非心跳日志
 
-			if slice.ContainString(c.Request.URL.Path, _ignoreLogUrls) {
+			if slice.EqualString(c.Request.URL.Path, localIgnoreUrls) {
 				// 匹配到url忽略日志记录
 				return
 			}
 
-			httpContext = model.GetHttpContext(c.Request.Context())
 			httpContext.Status = c.Writer.Status()
 			httpContext.EndTime = times.GetNowMillisecond()
 			runtime := httpContext.EndTime - httpContext.StartTime
 			runtimes := strconv.FormatInt(runtime, 10)
 			httpStatus := strconv.Itoa(httpContext.Status)
-			// msg := fmt.Sprintf("request|traceId=%s|clientVersion=%s|authToken=%s|platform=%s|start=%s|ip=%s|contentType=%s|method=%s|url=%s|body=%s|------response|end=%s|time=%s|status=%s|body=%s|",
-			//	httpContext.TraceId, clientVersion, authToken, platform, times.GetDateTimeStrByMillisecond(httpContext.StartTime), httpContext.Ip, contentType,
-			//	httpContext.Method, httpContext.Url, strings.ReplaceAll(body, "\n", "\\n"), times.GetDateTimeStrByMillisecond(httpContext.EndTime),
-			//	runtimes, httpStatus, blw.body.String())
 
+			respBody := blw.loggedBody()
 			logger.Logger().InfoCtx(c.Request.Context(),
-				strings.ReplaceAll(blw.body.String(), "\n", "\\n"),
+				strings.ReplaceAll(respBody, "\n", "\\n"),
 				zap.String("clientVersion", clientVersion),
-				zap.String("authToken", authToken),
+				zap.String("authToken", maskAuthToken(authToken)),
 				zap.String("duration", runtimes),
 				zap.String("app", app),
 				zap.String("platform", platform),
